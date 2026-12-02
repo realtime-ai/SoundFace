@@ -48,7 +48,7 @@ export class ViduProvider {
     const liveId = String(data.live.id), connId = crypto.randomUUID();
     return {
       liveId, secret: data.client_secret, connId,
-      transport: { type: 'alirtc', token: data.rtc.token, userId: data.rtc.user_id, renderUid: String(data.render_uid) },
+      transport: { type: 'alirtc', token: data.rtc.token, ...(data.rtc.channel_id ? { channelId: String(data.rtc.channel_id) } : {}), userId: data.rtc.user_id, renderUid: String(data.render_uid) },
       control: { type: 'vidu-ws', url: 'wss://api.vidu.cn/live/ws/live/connect', liveId, connId, clientSecret: data.client_secret }
     };
   }

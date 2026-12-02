@@ -3,10 +3,10 @@ const { createInterface } = require('node:readline');
 const { EventEmitter } = require('node:events');
 
 class AudioBridge extends EventEmitter {
-  constructor(binary, label = '虚拟麦克风') { super(); this.label = label; this.binary = binary; this.pending = new Map(); this.sequence = 0; this.child = null; }
+  constructor(binary, label = '虚拟麦克风', args = []) { super(); this.args = args; this.label = label; this.binary = binary; this.pending = new Map(); this.sequence = 0; this.child = null; }
   launch() {
     if (this.child) return;
-    const child = spawn(this.binary, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(this.binary, this.args, { stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     const fail = () => {
       if (this.child !== child) return;
@@ -21,6 +21,7 @@ class AudioBridge extends EventEmitter {
     child.stderr.resume();
     createInterface({ input: child.stdout }).on('line', line => {
       let data; try { data = JSON.parse(line); } catch { return; }
+      if (['rtc', 'rtc-frames', 'rtc-preview'].includes(data.event)) this.emit(data.event, data);
       if (data.event === 'frames') this.emit('frames', { submitted: data.submitted, dropped: data.dropped, converted: data.converted || 0 });
       if (data.event === 'levels') this.emit('levels', { inputPeak: data.inputPeak, outputPeak: data.outputPeak, capturedFrames: data.capturedFrames, outputFrames: data.outputFrames, sampleRate: data.sampleRate, inputSampleRate: data.inputSampleRate });
       if (data.event === 'stopped') this.emit('stopped', data.reason);

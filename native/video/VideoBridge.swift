@@ -2,9 +2,12 @@ import Foundation
 import AVFoundation
 import CoreMediaIO
 import CoreImage
+import CoreText
 
+private let emitLock = NSLock()
 func emit(_ object: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: object) {
+        emitLock.lock(); defer { emitLock.unlock() }
         FileHandle.standardOutput.write(data); FileHandle.standardOutput.write(Data([10]))
     }
 }
@@ -150,7 +153,19 @@ final class VideoRouter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         let capturedTime = CMTimeSubtract(receivedTime, CMTime(seconds: max(0, now - capturedAt) / 1000, preferredTimescale: 1_000_000_000))
         enqueue(image, capturedTime: capturedTime)
     }
-    private func enqueue(_ source: CIImage, capturedTime: CMTime? = nil) {
+    func nativeFrame(_ source: CIImage, capturedTime: CMTime, liveID: String) {
+        guard generatedSession == liveID else { return }
+        enqueue(source, capturedTime: capturedTime, label: true)
+    }
+    private lazy var aiLabel: CIImage? = {
+        guard let bitmap = CGContext(data: nil, width: 294, height: 44, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        bitmap.setFillColor(CGColor(red: 0.17, green: 0.25, blue: 0.71, alpha: 0.9)); bitmap.fill(CGRect(x: 0, y: 0, width: 294, height: 44))
+        bitmap.textPosition = CGPoint(x: 14, y: 13)
+        let text = NSAttributedString(string: "AI 合成 · SoundFace", attributes: [NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 20, nil), NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 1, alpha: 1)])
+        CTLineDraw(CTLineCreateWithAttributedString(text), bitmap)
+        return bitmap.makeImage().map { CIImage(cgImage: $0).transformed(by: CGAffineTransform(translationX: 962, y: 652)) }
+    }()
+    private func enqueue(_ source: CIImage, capturedTime: CMTime? = nil, label: Bool = false) {
         guard let pool, let descriptionRef, probe || outputQueue != nil else { return }
         let time = CMClockGetTime(CMClockGetHostTimeClock()); let now = time.seconds
         if now + 0.001 < nextEnqueue { return }
@@ -162,7 +177,8 @@ final class VideoRouter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         let scale = max(1280 / source.extent.width, 720 / source.extent.height)
         let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let centered = scaled.transformed(by: CGAffineTransform(translationX: (1280 - scaled.extent.width) / 2 - scaled.extent.minX, y: (720 - scaled.extent.height) / 2 - scaled.extent.minY))
-        context.render(centered, to: target, bounds: CGRect(x: 0, y: 0, width: 1280, height: 720), colorSpace: CGColorSpaceCreateDeviceRGB())
+        let finalImage = label ? (aiLabel?.composited(over: centered) ?? centered) : centered
+        context.render(finalImage, to: target, bounds: CGRect(x: 0, y: 0, width: 1280, height: 720), colorSpace: CGColorSpaceCreateDeviceRGB())
         let presentationTime = capturedTime ?? time
         if CMClockGetTime(CMClockGetHostTimeClock()).seconds - presentationTime.seconds > 0.25 { dropped += 1; report(at: now); return }
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 30), presentationTimeStamp: presentationTime, decodeTimeStamp: .invalid)
@@ -187,6 +203,9 @@ final class VideoRouter: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
 enum VideoBridgeMain {
 static func main() {
 let router = VideoRouter()
+let rtc = NativeRTC(queue: router.queue)
+rtc.onFrame = { image, time, id in router.nativeFrame(image, capturedTime: time, liveID: id) }
+let selfTest = CommandLine.arguments.contains("--rtc-self-test")
 if CommandLine.arguments.contains("--list") { emit(list()); exit(0) }
 DispatchQueue.global().async {
     while let line = readLine() {
@@ -195,6 +214,13 @@ DispatchQueue.global().async {
             let id = command["id"] ?? NSNull()
             do {
                 switch command["action"] as? String {
+                case "rtc-sdk-check" where selfTest: emit(["id": id, "ok": true, "result": SFRTCCheck()])
+                case "rtc-info": emit(["id": id, "ok": true, "version": String(cString: SFRTCVersion())])
+                case "rtc-start": try rtc.start(command); emit(["id": id, "ok": true])
+                case "rtc-stop": rtc.stop(); emit(["id": id, "ok": true])
+                case "rtc-preview-ack": rtc.acknowledge(command); emit(["id": id, "ok": true])
+                case "rtc-test-start" where selfTest: try rtc.start(command, simulate: true); emit(["id": id, "ok": true])
+                case "rtc-test-frame" where selfTest: try rtc.testFrame(command); emit(["id": id, "ok": true])
                 case "list": emit(list().merging(["id": id, "ok": true]) { _, new in new })
                 case "start": try router.start(uid: command["uid"] as? String ?? "", liveID: command["liveID"] as? String ?? ""); emit(["id": id, "ok": true, "running": true])
                 case "frame": try router.generatedFrame(command); emit(["id": id, "ok": true])
@@ -204,7 +230,7 @@ DispatchQueue.global().async {
             } catch { emit(["id": id, "ok": false, "error": error.localizedDescription]) }
         }
     }
-    router.queue.async { router.stop(); exit(0) }
+    router.queue.async { rtc.stop(); router.stop(); exit(0) }
 }
 RunLoop.main.run()
 }

@@ -12,3 +12,5 @@ dist/
 .soundface-local/
 
 output/playwright/
+
+output/native-rtc/

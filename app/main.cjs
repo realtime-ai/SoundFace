@@ -11,12 +11,14 @@ const { CameraExtension } = require('./camera-extension.cjs');
 const { GeneratedVideoRelay } = require('./generated-video.cjs');
 const { CharacterLibrary, loadBuiltinManifest } = require('./characters.cjs');
 const { loadServiceConfig } = require('./service-config.cjs');
+const { NativeRTC } = require('./native-rtc.cjs');
 const { ConnectionTrace } = require('./connection-trace.cjs');
 
 const root = path.join(__dirname, '..');
 const resources = app.isPackaged ? process.resourcesPath : path.join(root, 'build');
 const uiURL = pathToFileURL(path.join(__dirname, 'index.html')).href;
 const diagnosing = process.argv.includes('--diagnose');
+let nativeRTC, mediaMode = 'native';
 let window, bridge, videoBridge, audio, video, cloud, characters, cameraExtension, generatedVideo, quitting = false;
 if (!diagnosing && !app.requestSingleInstanceLock()) app.exit(0);
 app.on('second-instance', () => { window?.show(); window?.focus(); });
@@ -85,7 +87,7 @@ app.whenReady().then(async () => {
     if (!field || typeof id !== 'string' || id.length > 254 || (code !== undefined && (typeof code !== 'string' || code.length > 10))) throw new Error('出了点问题，请再试一次。（错误代码：输入无效）');
     return code === undefined ? { [field]: id } : { [field]: id, code };
   };
-  const requireNoSession = () => { if (cloud.starting || cloud.stopping || cloud.live || cloud.state.billing === 'unknown') throw new Error('请先关闭虚拟摄像头。'); };
+  const requireNoSession = () => { if (nativeRTC?.starting || nativeRTC?.stopping || cloud.starting || cloud.stopping || cloud.live || cloud.state.billing === 'unknown') throw new Error('请先关闭虚拟摄像头。'); };
   handle('account-code', (method, id) => backend.requestCode(method, loginBody(method, id)));
   handle('account-login', async (method, id, code) => { requireNoSession(); const account = await backend.login(method, loginBody(method, id, code)); saveToken(backend.token); publishAccount(); return account.name; });
   handle('account-redeem', async code => { if (typeof code !== 'string' || code.length > 64) throw new Error('兑换码无效'); const result = await backend.redeem(code); publishAccount(); return { credits: result.credits }; });
@@ -113,6 +115,9 @@ app.whenReady().then(async () => {
     if (['vidu', 'test-pattern'].includes(uid)) return true;
     return systemPreferences.askForMediaAccess('camera');
   }, '摄像头');
+  nativeRTC = new NativeRTC({ bridge: videoBridge, video, cloud, permission: () => systemPreferences.askForMediaAccess('camera'), privacy: () => audio.state.privacy, tcp: rtcTransport === 'tcp' });
+  nativeRTC.on('preview', frame => sendState('native-preview', frame));
+  nativeRTC.on('diagnostic', diagnostic => { if (connectionTrace.record(diagnostic)) { persistConnectionTrace(); sendState('cloud-diagnostic-state', connectionTrace.snapshot()); } });
   audio.on('state', state => sendState('audio-state', state));
   generatedVideo = new GeneratedVideoRelay(videoBridge, liveID => video.state.running && !video.state.privacy && (video.state.inputUID === 'test-pattern' ? video.state.frameLiveID === liveID : ['vidu', 'vidu-probe'].includes(video.state.inputUID) && ['waiting_frames', 'live'].includes(cloud.state.phase) && cloud.state.liveId === liveID));
   video.on('state', state => { if (!state.running) generatedVideo.disarm(); sendState('video-state', state); });
@@ -120,6 +125,7 @@ app.whenReady().then(async () => {
   cloud.on('state', state => {
     if (['stopping', 'ended', 'error'].includes(state.phase)) {
       generatedVideo.disarm();
+      if (nativeRTC.liveID || nativeRTC.starting) void nativeRTC.stop();
       if (video.state.running && ['vidu', 'vidu-probe'].includes(video.state.inputUID)) void video.stop().catch(() => {});
     }
     sendState('cloud-state', state);
@@ -145,7 +151,7 @@ app.whenReady().then(async () => {
       permissions: { microphone: systemPreferences.getMediaAccessStatus('microphone'), camera: systemPreferences.getMediaAccessStatus('camera') },
       camera: { built: cameraBuilt(), deviceVisible: cameras.installed, inputs: cameras.inputs, message: cameras.installed ? '系统已枚举帧输入流 · 会议采集仍需验证' : '扩展构建版 · 未签名激活，尚不能在会议中采集' },
       cameraExtension: cameraExtension.snapshot(),
-      cloud: { ...cloud.snapshot(), transport: rtcTransport }, cloudDiagnostics: connectionTrace.snapshot(), characters: characters.list()
+      cloud: { ...cloud.snapshot(), transport: rtcTransport, mediaMode }, cloudDiagnostics: connectionTrace.snapshot(), characters: characters.list()
     };
   });
   handle('audio-start', uid => audio.start(inputUID(uid, 'microphone')));
@@ -172,7 +178,7 @@ app.whenReady().then(async () => {
     if (video.state.running) throw new Error('请先关闭虚拟摄像头，再安装。');
     return cameraExtension.activate();
   });
-  const requireIdleCharacters = () => { if (cloud.starting || cloud.stopping || cloud.live || cloud.state.billing === 'unknown') throw new Error('上一次的数字人还没完全停止，请先关闭虚拟摄像头。'); };
+  const requireIdleCharacters = () => { if (nativeRTC?.starting || nativeRTC?.stopping || cloud.starting || cloud.stopping || cloud.live || cloud.state.billing === 'unknown') throw new Error('上一次的数字人还没完全停止，请先关闭虚拟摄像头。'); };
   handle('characters-import', async () => {
     requireIdleCharacters();
     const result = await dialog.showOpenDialog(window, { title: '选择角色照片', buttonLabel: '添加角色', properties: ['openFile'], filters: [{ name: '图片（JPG、PNG）', extensions: ['jpg', 'jpeg', 'png'] }] });
@@ -183,15 +189,24 @@ app.whenReady().then(async () => {
   });
   // Separate from 'status' so the library loads even if a native helper is unavailable.
   handle('characters-list', () => characters.list());
-  handle('cloud-state', () => ({ ...cloud.snapshot(), transport: rtcTransport }));
+  handle('cloud-state', () => ({ ...cloud.snapshot(), transport: rtcTransport, mediaMode }));
   handle('characters-remove', id => { requireIdleCharacters(); return characters.remove(id); });
-  handle('cloud-start', characterId => { if (audio.state.privacy) throw new Error('请先退出隐私暂停'); return cloud.start(characterId); });
-  handle('cloud-stop', () => cloud.stop());
-  handle('cloud-heartbeat', metrics => cloud.heartbeat(metrics));
+  handle('cloud-mode', mode => { requireNoSession(); if (nativeRTC.starting || nativeRTC.stopping || !['native', 'web'].includes(mode)) throw new Error('请先关闭虚拟摄像头。'); mediaMode = mode; return mode; });
+  handle('native-preview-ack', packet => nativeRTC.acknowledge(packet));
+  handle('cloud-start', (characterId, options = {}) => {
+    if (audio.state.privacy) throw new Error('请先退出隐私暂停');
+    if (mediaMode === 'native') {
+      if (typeof options.cameraLabel !== 'string' || options.cameraLabel.length > 512 || typeof options.output !== 'boolean') throw new Error('摄像头参数无效');
+      return nativeRTC.start(characterId, options);
+    }
+    return cloud.start(characterId);
+  });
+  handle('cloud-stop', async () => { const results = await Promise.all([nativeRTC.stop(), cloud.stop()]); return results[1]; });
+  handle('cloud-heartbeat', metrics => cloud.heartbeat(mediaMode === 'native' ? nativeRTC.metrics : metrics));
   handle('privacy', async enabled => {
     if (typeof enabled !== 'boolean') throw new Error('出了点问题，请再试一次。（错误代码：隐私状态无效）');
     if (enabled) generatedVideo.disarm();
-    const results = await Promise.allSettled([audio.setPrivacy(enabled), video.setPrivacy(enabled), ...(enabled ? [cloud.stop('隐私暂停')] : [])]);
+    const results = await Promise.allSettled([audio.setPrivacy(enabled), video.setPrivacy(enabled), ...(enabled ? [nativeRTC.stop(), cloud.stop('隐私暂停')] : [])]);
     const failed = results.find(item => item.status === 'rejected'); if (failed) throw failed.reason;
     return audio.snapshot();
   });
@@ -233,17 +248,19 @@ app.whenReady().then(async () => {
     child.webContents.on('will-navigate', event => event.preventDefault());
   });
   window.webContents.on('will-navigate', event => event.preventDefault());
-  window.webContents.on('render-process-gone', () => { audio.close(); video.close(); void cloud.stop('界面已退出'); });
-  window.webContents.on('unresponsive', () => { audio.close(); video.close(); void cloud.stop('界面失去响应'); });
+  window.webContents.on('render-process-gone', () => { audio.close(); video.close(); void nativeRTC.stop(); void cloud.stop('界面已退出'); });
+  window.webContents.on('unresponsive', () => { audio.close(); video.close(); void nativeRTC.stop(); void cloud.stop('界面失去响应'); });
   await window.loadURL(uiURL);
 });
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', event => {
   if (quitting) return;
   event.preventDefault(); quitting = true;
-  bridge?.close(); videoBridge?.close();
+  bridge?.close();
+  // End capture before closing the helper's stdin; EOF also tears down RTC.
+  const endingNative = nativeRTC?.stop().finally(() => videoBridge?.close());
   cameraExtension?.close(); generatedVideo?.disarm();
   // Await hangup and settlement, including an in-flight create request.
-  Promise.resolve(cloud?.stop('应用退出')).finally(() => setTimeout(() => app.quit(), 150));
+  Promise.allSettled([endingNative, cloud?.stop('应用退出')]).finally(() => setTimeout(() => app.quit(), 150));
 });
 process.on('SIGTERM', () => app.quit());

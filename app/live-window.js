@@ -36,7 +36,7 @@
       privacy: audio.privacy, testMode, testRunning: testSource.running,
       cloudPhase: cloudState.phase, cloudFrames: frameCount, lastFrameAt, now: Date.now()
     });
-    compositor.render(source, source === 'test' ? testCanvas : source === 'cloud' ? $('cloud-preview') : null);
+    compositor.render(source, source === 'test' ? testCanvas : source === 'cloud' ? cloudPicture() : null);
     if (Date.now() - lastBadgeAt > 500) { lastBadgeAt = Date.now(); drawPanel(); }
   }
   function syncTestSource() {

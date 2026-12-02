@@ -18,7 +18,7 @@
   function frame() {
     const useTest = testSelected();
     const source = chooseLiveSource({ privacy: audio.privacy, testMode: useTest, testRunning: testSource.running, cloudPhase: cloudState.phase, cloudFrames: frameCount, lastFrameAt, now: Date.now() });
-    lastSource = composer.render(source, source === 'test' ? testCanvas : source === 'cloud' ? $('cloud-preview') : null, $('selected-character-image'), beforeImage).source;
+    lastSource = composer.render(source, source === 'test' ? testCanvas : source === 'cloud' ? cloudPicture() : null, $('selected-character-image'), beforeImage).source;
     if (recorder && Date.now() - startedAt >= MAX_MS) void stop();
     if (recorder && audio.privacy) void stop('隐私暂停，录制已停止。');
     drawPanel();

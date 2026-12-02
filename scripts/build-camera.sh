@@ -11,9 +11,18 @@ codesign --force --sign - --entitlements "$ROOT/native/camera/Camera.entitlement
 codesign --verify --strict "$BUNDLE"
 echo 'Camera Extension compiled. Ad-hoc signed only; Apple team signing and activation remain unverified.'
 
-xcrun swiftc -O -target "$(uname -m)-apple-macosx13.0" "$ROOT/native/video/GeneratedFrame.swift" "$ROOT/native/video/VideoBridge.swift" \
-  -framework AVFoundation -framework CoreMediaIO -framework CoreMedia -framework CoreVideo -framework CoreImage -framework ImageIO \
+bash "$ROOT/scripts/fetch-rtc-sdk.sh"
+mkdir -p "$ROOT/build/Frameworks"
+for FRAMEWORK in AliRTCSdk UTDID PluginAAC; do
+  ditto "$ROOT/.cache/alirtc/$FRAMEWORK.framework" "$ROOT/build/Frameworks/$FRAMEWORK.framework"
+done
+xcrun clang++ -O2 -fobjc-arc -std=c++17 -mmacosx-version-min=13.0 -isystem "$(xcrun --show-sdk-path)/usr/include/c++/v1" -F "$ROOT/build/Frameworks" -c "$ROOT/native/rtc/RTCBridge.mm" -o "$ROOT/build/RTCBridge.o"
+xcrun swiftc -O -target "$(uname -m)-apple-macosx13.0" -import-objc-header "$ROOT/native/rtc/RTCBridge.h" "$ROOT/native/rtc/NativeRTC.swift" "$ROOT/build/RTCBridge.o" -F "$ROOT/build/Frameworks" -framework AliRTCSdk -lc++ \
+  -Xlinker -rpath -Xlinker @executable_path/../Frameworks -Xlinker -rpath -Xlinker @executable_path/../Frameworks/AliRTCSdk.framework/Versions/A/Frameworks -Xlinker -rpath -Xlinker @executable_path/Frameworks -Xlinker -rpath -Xlinker @executable_path/Frameworks/AliRTCSdk.framework/Versions/A/Frameworks "$ROOT/native/video/GeneratedFrame.swift" "$ROOT/native/video/VideoBridge.swift" \
+  -framework AVFoundation -framework CoreMediaIO -framework CoreMedia -framework CoreVideo -framework CoreImage -framework ImageIO -framework CoreText \
   -o "$ROOT/build/soundface-video"
+# Sign nested libraries before the helper. Distribution team signing is separate.
+find "$ROOT/build/Frameworks" -type d -name '*.framework' -depth -exec codesign --force --sign - {} \;
 codesign --force --sign "${SOUNDFACE_SIGN_IDENTITY:--}" --identifier app.soundface.video "$ROOT/build/soundface-video"
 
 # Stable Node-API (no V8 ABI dependency). Use the local Node development headers.

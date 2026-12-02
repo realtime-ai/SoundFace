@@ -6,7 +6,8 @@ let character = (() => { try { return localStorage.getItem(CHARACTER_KEY) || DEF
 const rememberCharacter = () => { try { localStorage.setItem(CHARACTER_KEY, character); } catch { /* Not remembered this time. */ } };
 const ensureCharacter = () => { if (!characters.some(item => item.id === character)) character = characters.some(item => item.id === DEFAULT_CHARACTER) ? DEFAULT_CHARACTER : characters[0]?.id || DEFAULT_CHARACTER; };
 let characters = [{ id: 'qinghe', name: '青禾', thumbnail: '../assets/default-character.jpg', source: 'builtin', description: '自然清爽，保留你的动作与表情。' }], characterFilter = 'all';
-let rtcTransport = 'auto', connectionEvents = [];
+let rtcTransport = 'auto', connectionEvents = [], mediaMode = 'native', nativeActive = false;
+const cloudPicture = () => nativeActive ? $('native-preview') : $('cloud-preview');
 let rtcEngine = null, cloudGeneration = 0, heartbeatTimer = null, frameCallback = null, frameCount = 0, lastFrameAt = 0, awaitingFrameAt = 0;
 const framePump = new RemoteFramePump({
   route: () => {
@@ -19,7 +20,7 @@ const framePump = new RemoteFramePump({
 });
 const localTestSource = new LocalTestSource($('test-preview'), { fps: 30 });
 const outputIntent = new GeneratedOutputIntent({ start: () => api.startVideo('vidu'), stop: () => api.stopVideo() });
-const frameMetrics = () => ({ frames: frameCount, width: $('cloud-preview').videoWidth, height: $('cloud-preview').videoHeight });
+const frameMetrics = () => ({ frames: frameCount, width: cloudPicture().videoWidth || cloudPicture().width, height: cloudPicture().videoHeight || cloudPicture().height });
 async function attachGeneratedOutput(generation) {
   try {
     const state = await outputIntent.onFrame(() => api.cloudHeartbeat(frameMetrics()));
@@ -64,6 +65,8 @@ function renderCharacters() {
 }
 function cloudDraw() {
   const active = cloudActive();
+  $('cloud-mode').disabled = active || stopPending();
+  $('cloud-mode').value = mediaMode;
   const connectionLabels = { 'attempt-start': '开始连接', 'rtc-joined': '已加入 RTC 房间', 'video-publish': '视频发布状态', 'rtc-connection': 'RTC 连接状态', 'render-online': '生成端上线', 'render-offline': '生成端离线', 'render-subscription': '生成视频订阅状态', 'first-frame': '收到生成首帧', 'start-error': '连接错误', 'stop': '停止请求' };
   const entries = connectionEvents.map(item => (connectionLabels[item.stage] || item.stage) + '：' + item.code);
   if (cloudState.closeReason) entries.push('服务端结束原因：' + cloudState.closeReason);
@@ -71,7 +74,7 @@ function cloudDraw() {
   $('cloud-connection-detail').textContent = entries.join('；') || '尚未连接数字人服务。';
   $('video-probe').disabled = busy || audio.privacy || (video.running ? video.inputUID !== 'vidu-probe' : cloudState.phase !== 'live');
   const stats = framePump.stats;
-  $('frame-metrics').textContent = stats.forwarded ? `本次运行累计传递 ${stats.forwarded} 帧 · 当前/最近一轮原生转换 ${video.converted || 0} 帧 · 平均读帧/编码 ${stats.encodeMs.toFixed(1)} ms · IPC/原生处理 ${stats.bridgeMs.toFixed(1)} ms（非端到端延迟）` : '尚未向虚拟摄像头提交生成帧。开启虚拟摄像头后，这里会显示实际转发计数。';
+  $('frame-metrics').textContent = nativeActive ? `原生输出累计入队 ${video.submitted || 0} 帧，丢弃 ${video.dropped || 0} 帧。预览单独限帧，不代表输出帧率。` : stats.forwarded ? `本次运行累计传递 ${stats.forwarded} 帧 · 当前/最近一轮原生转换 ${video.converted || 0} 帧 · 平均读帧/编码 ${stats.encodeMs.toFixed(1)} ms · IPC/原生处理 ${stats.bridgeMs.toFixed(1)} ms（非端到端延迟）` : '尚未向虚拟摄像头提交生成帧。开启虚拟摄像头后，这里会显示实际转发计数。';
   const on = vcamOn(), locked = active || stopPending();
   document.querySelectorAll('[data-character]').forEach(button => {
     button.classList.toggle('selected', button.dataset.character === character);
@@ -155,10 +158,11 @@ function cloudDraw() {
     $('preview-badge').textContent = '测试画面'; $('preview-badge').className = 'tag on'; $('preview-label').textContent = '测试画面 · 不开摄像头 · 不扣分钟';
     $('summary').textContent += ' · 测试画面';
   } else if (!active) $('preview-empty').hidden = false;
-  $('pip-label').hidden = $('camera-preview').hidden || audio.privacy;
+  $('pip-label').hidden = ($('camera-preview').hidden && $('native-camera-preview').hidden) || audio.privacy;
 }
 async function releaseRtc() {
   outputIntent.cancel(); framePump.reset();
+  for (const id of ['native-preview', 'native-camera-preview']) { $(id).hidden = true; $(id).getContext('2d').clearRect(0, 0, $(id).width, $(id).height); }
   clearInterval(heartbeatTimer); heartbeatTimer = null;
   if (frameCallback != null) $('cloud-preview').cancelVideoFrameCallback(frameCallback);
   frameCallback = null;
@@ -194,6 +198,17 @@ async function beginCloud({ output = false } = {}) {
   const check = () => { if (generation !== cloudGeneration || audio.privacy) throw ownError('已取消'); };
   cloudState = { phase: 'creating', billing: 'none', configured: true, error: '', frames: 0 }; draw();
   try {
+    if (mediaMode === 'native') {
+      nativeActive = true; frameCount = 0; lastFrameAt = 0;
+      const label = $('camera-input').value ? ($('camera-input').selectedOptions[0]?.textContent || '') : '';
+      stopCamera(); check();
+      // Permission is requested before any server/provider session is created.
+      const result = await api.startCloud(character, { cameraLabel: label, output }); check();
+      if (!result.native) throw ownError('原生连接没有启动，请重新开启。');
+      heartbeatTimer = setInterval(() => { void api.cloudHeartbeat({}).catch(() => {}); }, 1000);
+      return;
+    }
+    nativeActive = false;
     if (!stream) await startCamera();
     check();
     const deviceId = stream?.getVideoTracks()[0]?.getSettings().deviceId;
@@ -320,6 +335,7 @@ $('remove-character').onclick = async () => {
 };
 api.onCloud(state => {
   cloudState = state;
+  if (nativeActive && state.frames > 0) frameCount = state.frames;
   if (['stopping', 'ended', 'error'].includes(state.phase)) { ++cloudGeneration; void releaseRtc(); }
   if (state.error) message(state.error);
   draw(); maybeAutoStart();
@@ -328,7 +344,7 @@ api.onCloudDiagnostic(events => { connectionEvents = events; draw(); });
 renderCharacters();
 api.cloudState().then(state => { if (!cloudActive()) { cloudState = state; draw(); } }).catch(() => {});
 api.listCharacters().then(list => { if (Array.isArray(list) && list.length) { characters = list; if (!cloudActive()) ensureCharacter(); renderCharacters(); draw(); } }).catch(() => {});
-api.status().then(status => { cloudState = status.cloud; rtcTransport = status.cloud.transport || 'auto'; connectionEvents = status.cloudDiagnostics || []; characters = status.characters || characters; if ((cloudActive() || stopPending()) && cloudState.characterId && characters.some(item => item.id === cloudState.characterId)) character = cloudState.characterId; else ensureCharacter(); renderCharacters(); draw(); }).catch(error => message(error.message));
+api.status().then(status => { cloudState = status.cloud; mediaMode = status.cloud.mediaMode || 'native'; rtcTransport = status.cloud.transport || 'auto'; connectionEvents = status.cloudDiagnostics || []; characters = status.characters || characters; if ((cloudActive() || stopPending()) && cloudState.characterId && characters.some(item => item.id === cloudState.characterId)) character = cloudState.characterId; else ensureCharacter(); renderCharacters(); draw(); }).catch(error => message(error.message));
 let beauty = false;
 $('beauty-toggle').onclick = () => {
   beauty = !beauty; $('beauty-toggle').setAttribute('aria-pressed', String(beauty)); $('beauty-toggle').textContent = beauty ? '美颜 · 试用' : '美颜 · 关闭';
@@ -337,3 +353,36 @@ $('beauty-toggle').onclick = () => {
 ['smooth', 'tone', 'shape'].forEach(id => { $(id).oninput = () => { $(id + '-value').textContent = $(id).value; }; });
 $('beauty-reset').onclick = () => { for (const [id, value] of Object.entries({ smooth: 30, tone: 20, shape: 0 })) { $(id).value = value; $(id + '-value').textContent = value; } };
 window.addEventListener('beforeunload', () => { localTestSource.stop(); ++cloudGeneration; void releaseRtc(); void api.stopCloud(); });
+
+$('cloud-mode').onchange = async () => {
+  try { mediaMode = await api.setCloudMode($('cloud-mode').value); }
+  catch (error) { message(error.message); }
+  draw();
+};
+const nativePreviewTimes = [0, 0];
+function showNativePreview(packet) {
+  const token = cloudGeneration;
+  const ack = () => api.nativePreviewAck({ liveID: packet.liveID, kind: packet.kind }).catch(() => {});
+  if (!nativeActive || packet.liveID !== cloudState.liveId || audio.privacy || !cloudActive() || Date.now() - packet.capturedAt > 250) { void ack(); return; }
+  const image = new Image();
+  image.onerror = () => { void ack(); };
+  image.onload = () => {
+    try {
+      if (token !== cloudGeneration || audio.privacy || packet.liveID !== cloudState.liveId || !cloudActive() || Date.now() - packet.capturedAt > 250) return;
+      const canvas = $(packet.kind ? 'native-preview' : 'native-camera-preview');
+      canvas.width = image.naturalWidth; canvas.height = image.naturalHeight;
+      canvas.getContext('2d').drawImage(image, 0, 0); canvas.hidden = false;
+      nativePreviewTimes[packet.kind] = packet.capturedAt;
+      if (packet.kind) { lastFrameAt = packet.capturedAt; $('preview-empty').hidden = true; $('ai-label').hidden = false; }
+      $('pip-label').hidden = $('native-camera-preview').hidden;
+    } finally { void ack(); }
+  };
+  image.src = 'data:image/jpeg;base64,' + packet.jpeg;
+}
+api.onNativePreview(showNativePreview);
+setInterval(() => {
+  if (!nativeActive) return;
+  for (let kind = 0; kind < 2; kind++) if (Date.now() - nativePreviewTimes[kind] > 250) $(kind ? 'native-preview' : 'native-camera-preview').hidden = true;
+  if ($('native-preview').hidden) { $('ai-label').hidden = true; $('preview-empty').hidden = false; }
+  $('pip-label').hidden = $('native-camera-preview').hidden || audio.privacy;
+}, 100);

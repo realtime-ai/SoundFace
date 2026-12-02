@@ -1,6 +1,10 @@
 const rules = {
   'attempt-start': /^(auto|tcp)$/,
-  'rtc-joined': /^ok$/,
+  'rtc-joined': /^(ok|-?\d{1,10})$/,
+  'rtc-error': /^-?\d{1,10}$/,
+  'rtc-bye': /^-?\d{1,10}$/,
+  'rtc-expired': /^1$/,
+  'rtc-timeout': /^1$/,
   'video-publish': /^\d+(?:-\d+){0,3}$/,
   'rtc-connection': /^\d+(?:-\d+){0,3}$/,
   'render-online': /^ok$/,
